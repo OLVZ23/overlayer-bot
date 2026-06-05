@@ -1,0 +1,26 @@
+# Overlayer Bot Config
+# All amounts in token units (not wei)
+# For T+ and C+: 1 = 1 token (18 decimals internally)
+# For USDT/USDC mint: 1 = 1 USDT/USDC (6 decimals internally)
+
+# ─── Send Config ───
+# Minimum balance to trigger send (in tokens)
+send_t_plus_min=150
+send_c_plus_min=100
+
+# Amount to send per transaction (in tokens)
+send_t_plus_amount=150
+send_c_plus_amount=100
+
+# ─── Stake Config ───
+# Amount to stake (in tokens)
+stake_c_plus_amount=500
+stake_t_plus_amount=0
+
+# ─── Mint Config ───
+# Collateral amount to mint (in USDT/USDC units)
+mint_t_plus_amount=200
+mint_c_plus_amount=700
+
+# ─── Daily TX ───
+daily_tx_count=57

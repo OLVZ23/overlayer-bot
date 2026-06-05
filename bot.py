@@ -15,6 +15,8 @@ Usage:
 Files:
   privkey.txt    — one private key per line (0x...)
   proxy.txt      — one proxy per line (http://user:pass@host:port)
+  recipient.txt  — one recipient address per line (0x...)
+  config.txt     — key=value config (see defaults below)
 """
 
 import os, sys, json, time, traceback, random, requests
@@ -49,6 +51,37 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROGRESS_FILE = os.path.join(SCRIPT_DIR, "progress.json")
 PRIVKEY_FILE = os.path.join(SCRIPT_DIR, "privkey.txt")
 PROXY_FILE = os.path.join(SCRIPT_DIR, "proxy.txt")
+RECIPIENT_FILE = os.path.join(SCRIPT_DIR, "recipient.txt")
+CONFIG_FILE = os.path.join(SCRIPT_DIR, "config.txt")
+
+# ─── Default Config ───
+DEFAULT_CONFIG = {
+    "send_t_plus_min": "150",       # minimum T+ balance to trigger send (in tokens, not wei)
+    "send_c_plus_min": "100",       # minimum C+ balance to trigger send (in tokens, not wei)
+    "send_t_plus_amount": "150",    # T+ amount to send per tx (in tokens)
+    "send_c_plus_amount": "100",    # C+ amount to send per tx (in tokens)
+    "stake_c_plus_amount": "500",   # C+ amount to stake (in tokens)
+    "stake_t_plus_amount": "0",     # T+ amount to stake (in tokens, 0 = skip)
+    "mint_t_plus_amount": "200",    # USDT amount to mint T+ (in USDT units, 6 dec)
+    "mint_c_plus_amount": "700",    # USDC amount to mint C+ (in USDC units, 6 dec)
+    "daily_tx_count": "57",         # number of daily mint tx
+}
+
+def load_config():
+    """Load config from config.txt, fallback to defaults."""
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    cfg[k.strip()] = v.strip()
+    except FileNotFoundError:
+        pass
+    return cfg
 
 # ─── ABIs ───
 ERC20_ABI = [
@@ -113,7 +146,7 @@ def select_rpc():
 
 # ─── Account Context ───
 class AccountCtx:
-    def __init__(self, idx, wallet, proxy=None):
+    def __init__(self, idx, wallet, proxy=None, config=None, recipients=None):
         self.idx = idx
         self.addr = Web3.to_checksum_address(wallet["address"])
         self.pk = wallet["private_key"]
@@ -121,6 +154,8 @@ class AccountCtx:
             self.pk = "0x" + self.pk
         self.account = Account.from_key(self.pk)
         self.proxy = proxy
+        self.config = config or DEFAULT_CONFIG
+        self.recipients = recipients or []
 
         # HTTP session with fingerprint + proxy
         fp = FINGERPRINTS[idx % len(FINGERPRINTS)]
@@ -286,14 +321,21 @@ class AccountCtx:
         r = self.send_tx(params, "bridge")
         return r and r.status == 1
 
-    def send_t_plus(self, amount):
-        self.log(f"Sending {amount / 1e18:.4f} T+...")
-        c = self.erc20(T_PLUS)
-        tx = self.build_tx(c.functions.transfer(Web3.to_checksum_address(self.addr), amount))
-        r = self.send_tx(tx, "send T+")
+    def send_token_to_recipient(self, token_addr, amount, label):
+        """Send token to a random recipient from recipient.txt."""
+        if not self.recipients:
+            self.log(f"  No recipients in recipient.txt, skipping {label} send")
+            return False
+
+        recipient = random.choice(self.recipients)
+        self.log(f"Sending {amount / 1e18:.4f} {label} to {recipient[:10]}...")
+        c = self.erc20(token_addr)
+        tx = self.build_tx(c.functions.transfer(Web3.to_checksum_address(recipient), amount))
+        r = self.send_tx(tx, f"send {label}")
         return r and r.status == 1
 
     def receive_task(self):
+        """Receive task: self-transfer 10 T+."""
         self.log("Receive: self-transfer 10 T+...")
         c = self.erc20(T_PLUS)
         tx = self.build_tx(c.functions.transfer(Web3.to_checksum_address(self.addr), 10 * 10**18))
@@ -368,6 +410,7 @@ class AccountCtx:
         self.log("Overlayer DAILY BOT")
         self.log("=" * 50)
 
+        cfg = self.config
         token, tasks = self.print_status()
         if not token or not tasks: return
 
@@ -378,53 +421,92 @@ class AccountCtx:
         self.log(f"--- EXECUTING {len(pending)} TASKS ---")
         usdt_bal, _ = self.get_balance(USDT)
         usdc_bal, _ = self.get_balance(USDC)
+        tp_bal, _ = self.get_balance(T_PLUS)
         cp_bal, _ = self.get_balance(C_PLUS)
 
+        # Config values (in token units, convert to wei)
+        send_t_min = int(cfg["send_t_plus_min"]) * 10**18
+        send_c_min = int(cfg["send_c_plus_min"]) * 10**18
+        send_t_amt = int(cfg["send_t_plus_amount"]) * 10**18
+        send_c_amt = int(cfg["send_c_plus_amount"]) * 10**18
+        stake_c_amt = int(cfg["stake_c_plus_amount"]) * 10**18
+        stake_t_amt = int(cfg["stake_t_plus_amount"]) * 10**18
+        mint_t_amt = int(cfg["mint_t_plus_amount"]) * 1_000_000  # USDT 6 dec
+        mint_c_amt = int(cfg["mint_c_plus_amount"]) * 1_000_000  # USDC 6 dec
+        daily_count = int(cfg["daily_tx_count"])
+
+        # Mint C+ if needed
         need_c = any('bridge' in t['title'].lower() or 'stake' in t['title'].lower() for t in pending)
-        if need_c and cp_bal < 600 * 10**18 and usdc_bal >= 700_000_000:
+        if need_c and cp_bal < stake_c_amt + 300 * 10**18 and usdc_bal >= mint_c_amt:
             try:
-                self.mint_tokens(700_000_000, USDC, C_PLUS, "C+")
+                self.mint_tokens(mint_c_amt, USDC, C_PLUS, "C+")
                 time.sleep(2); cp_bal, _ = self.get_balance(C_PLUS)
             except Exception as e: self.log(f"Mint C+ err: {e}")
 
-        if any('mint' in t['title'].lower() for t in pending) and usdt_bal >= 200_000_000:
-            try: self.mint_tokens(200_000_000, USDT, T_PLUS, "T+")
+        # Mint T+ if needed
+        if any('mint' in t['title'].lower() for t in pending) and usdt_bal >= mint_t_amt:
+            try: self.mint_tokens(mint_t_amt, USDT, T_PLUS, "T+")
             except Exception as e: self.log(f"Mint T+ err: {e}")
             time.sleep(2)
 
+        # Stake C+
         if any('stake' in t['title'].lower() for t in pending):
             cp_bal, _ = self.get_balance(C_PLUS)
-            if cp_bal >= 500 * 10**18:
-                try: self.stake_tokens(C_PLUS, STAKED_C, 500 * 10**18, "C+")
-                except Exception as e: self.log(f"Stake err: {e}")
-            else: self.log(f"C+ low for stake: {cp_bal/1e18:.1f}")
+            if cp_bal >= stake_c_amt:
+                try: self.stake_tokens(C_PLUS, STAKED_C, stake_c_amt, "C+")
+                except Exception as e: self.log(f"Stake C+ err: {e}")
+            else: self.log(f"C+ low for stake: {cp_bal/1e18:.1f} (need {cfg['stake_c_plus_amount']})")
             time.sleep(2)
 
+        # Stake T+ (if configured)
+        if stake_t_amt > 0 and any('stake' in t['title'].lower() for t in pending):
+            tp_bal, _ = self.get_balance(T_PLUS)
+            if tp_bal >= stake_t_amt:
+                try: self.stake_tokens(T_PLUS, STAKED_C, stake_t_amt, "T+")
+                except Exception as e: self.log(f"Stake T+ err: {e}")
+            else: self.log(f"T+ low for stake: {tp_bal/1e18:.1f} (need {cfg['stake_t_plus_amount']})")
+            time.sleep(2)
+
+        # Bridge C+
         if any('bridge' in t['title'].lower() for t in pending):
             cp_bal, _ = self.get_balance(C_PLUS)
-            if cp_bal >= 300 * 10**18:
-                try: self.bridge_c_plus(300 * 10**18)
+            bridge_amt = 300 * 10**18
+            if cp_bal >= bridge_amt:
+                try: self.bridge_c_plus(bridge_amt)
                 except Exception as e: self.log(f"Bridge err: {e}")
             else: self.log(f"C+ low for bridge: {cp_bal/1e18:.1f}")
             time.sleep(2)
 
+        # Send T+ to random recipient
         if any(t['title'].lower().startswith('send') for t in pending):
             tp_bal, _ = self.get_balance(T_PLUS)
-            if tp_bal >= 150 * 10**18:
-                try: self.send_t_plus(150 * 10**18)
-                except Exception as e: self.log(f"Send err: {e}")
-            else: self.log(f"T+ low for send: {tp_bal/1e18:.1f}")
+            if tp_bal >= send_t_min:
+                try: self.send_token_to_recipient(T_PLUS, send_t_amt, "T+")
+                except Exception as e: self.log(f"Send T+ err: {e}")
+            else: self.log(f"T+ low for send: {tp_bal/1e18:.1f} (min: {cfg['send_t_plus_min']})")
             time.sleep(2)
 
+        # Send C+ to random recipient
+        if any('send' in t['title'].lower() and 'c+' in t['title'].lower() for t in pending):
+            cp_bal, _ = self.get_balance(C_PLUS)
+            if cp_bal >= send_c_min:
+                try: self.send_token_to_recipient(C_PLUS, send_c_amt, "C+")
+                except Exception as e: self.log(f"Send C+ err: {e}")
+            else: self.log(f"C+ low for send: {cp_bal/1e18:.1f} (min: {cfg['send_c_plus_min']})")
+            time.sleep(2)
+
+        # Receive
         if any('receive' in t['title'].lower() for t in pending):
             try: self.receive_task()
             except Exception as e: self.log(f"Receive err: {e}")
             time.sleep(2)
 
+        # Daily 57 TX
         if any('daily' in t['title'].lower() or 'transaction' in t['title'].lower() for t in pending):
-            try: self.daily_mint_loop(57)
+            try: self.daily_mint_loop(daily_count)
             except Exception as e: self.log(f"Daily err: {e}")
 
+        # OG Mint
         self.log("--- OG ---")
         self.mint_og()
 
@@ -442,7 +524,11 @@ def main():
     parser.add_argument("--account", type=int, default=-1, help="Run single account by index")
     args = parser.parse_args()
 
-    # Load wallets from privkey.txt (one private key per line)
+    # Load config
+    config = load_config()
+    log(f"Config loaded: {len(config)} keys")
+
+    # Load wallets from privkey.txt
     raw_keys = load_lines(PRIVKEY_FILE)
     if not raw_keys:
         log(f"NO KEYS FOUND: {PRIVKEY_FILE}")
@@ -463,11 +549,18 @@ def main():
     proxies = load_lines(PROXY_FILE)
     log(f"Loaded {len(proxies)} proxies")
 
+    # Load recipients
+    recipients = load_lines(RECIPIENT_FILE)
+    if recipients:
+        log(f"Loaded {len(recipients)} recipients")
+    else:
+        log("No recipient.txt found — send tasks will be skipped")
+
     # Build contexts
     accounts = []
     for i, w in enumerate(wallets):
         proxy = proxies[i] if i < len(proxies) else None
-        accounts.append(AccountCtx(i, w, proxy))
+        accounts.append(AccountCtx(i, w, proxy, config=config, recipients=recipients))
 
     if args.account >= 0:
         if args.account < len(accounts):
@@ -486,7 +579,7 @@ def main():
                 if args.status:
                     ctx.print_status()
                 elif args.daily:
-                    ctx.daily_mint_loop(57)
+                    ctx.daily_mint_loop(int(config["daily_tx_count"]))
                 else:
                     ctx.run_all()
             except Exception as e:

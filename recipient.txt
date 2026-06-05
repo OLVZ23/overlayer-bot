@@ -1,0 +1,7 @@
+# Recipient addresses for Send tasks
+# One address per line (0x...)
+# Bot picks random recipient for each send tx
+# 
+# Example:
+# 0x1234567890abcdef1234567890abcdef12345678
+# 0xabcdefabcdefabcdefabcdefabcdefabcdefabcd
